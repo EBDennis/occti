@@ -32,11 +32,11 @@ fit_occ <- function(spp,
                     trendyears = NULL,
                     nstart = 1,
                     allsites = NULL,
-                    qval = NULL,
+                    qval = 0.025,
                     prev_start = NULL,
                     outputdir = NULL,
                     printprogress = FALSE,
-                    engine = engine,
+                    engine = "C",
                     prev_output = NULL,
                     irun = 0){
 
@@ -48,8 +48,21 @@ fit_occ <- function(spp,
   if(is.null(minyear)) minyear <- min(obdata$Year)
   if(is.null(maxyear)) maxyear <- max(obdata$Year)
 
-  # Add a column for list length is needed
+  # Add a column for list length if needed
   if(!("listL" %in% colnames(obdata))) obdata <- add_listL(obdata)
+
+  listLtype <- ifelse(grepl("listLcat", detformula), "cat", "cont")
+
+  # Add categorical list length column if needed
+  if(listLtype == "cat" & !("listLcat" %in% colnames(obdata))){
+    obdata[, listLcat := "single"]
+    obdata[listL %in% 2:3, listLcat := "short"]
+    obdata[listL >= 4, listLcat := "comp"]
+
+  }
+
+  if(listLtype == "cat")
+    obdata$listLcat <- factor(obdata$listLcat, levels = c("single","short","comp"))
 
   if(is.null(allsites)) # allsites <- unique(select(obdata, c("Gridref", covnames)))
     allsites <- unique(obdata[, c("Gridref", covnames), with=FALSE])
@@ -57,25 +70,24 @@ fit_occ <- function(spp,
   st1 <- Sys.time()
   # Data prep
   #==================================================================
-  #obdata <- filter(obdata, Year %in%  minyear:maxyear)
-  obdata <- obdata[obdata$Year %in%  minyear:maxyear,]
+  obdata <- obdata[Year %in%  minyear:maxyear]
 
   # Calculate seasonal variation across years
-  obdata_sp <- filter(obdata, Species == spp)
-  pweek <- obdata_sp %>% group_by(Week) %>% summarise(N=n())
-  #obdata_sp <- obdata[Species == spp]
-  #pweek <- obdata_sp[, .N, by = Week]
-  pweek$N <- pweek$N/sum(pweek$N)
+  obdata_sp <- obdata[Species == spp]
+  pweek <- obdata_sp[, .N, by = Week]
+  pweek$SEAS <- pweek$N/sum(pweek$N)
+  pweek <- pweek[, .(Week, SEAS)]
+  # If not all weeks represented then add the missing ones with a value of zero
   if(nrow(pweek) < length(unique(obdata$Week))){
     pweek <- rbind(pweek, data.frame(Week =
                                        unique(obdata$Week)[!(unique(obdata$Week)
-                                                             %in% pweek$Week)], N=0))
+                                                             %in% pweek$Week)], SEAS = 0))
   }
-  # Make weeks 52 and 53 the same
-  pweek[pweek$Week %in% c(52,53),]$N <- pweek[pweek$Week == 52,]$N
+  # Use value for week 52 or week 53 too
+  pweek[pweek$Week %in% c(52,53),]$SEAS <- pweek[pweek$Week == 52,]$SEAS
   # pweek[Week %in% c(52,53), N := pweek[pweek$Week == 52,]$N]
 
-  # Loop over years
+  # Loop over years to fit occupancy model separately for each year
   #==================================================================
   years <- sort(unique(obdata[obdata$Species == spp,]$Year))
   months <- coefs <- z <- aics <- NULL
@@ -83,6 +95,7 @@ fit_occ <- function(spp,
     m <- 0
     if(printprogress)cat(spp,"for",kyear,"at",base::date(),"\n")
 
+    # Subset data to current year
     if("Year" %in% colnames(allsites)){
       allsitesk <- filter(allsites, Year == kyear)
       #allsitesk <- allsites[Year == kyear]
@@ -96,7 +109,7 @@ fit_occ <- function(spp,
     # Check there are records that year!
     if(nrow(subset(obdatak, Species==spp))==0) next()
 
-    # Limit to species months
+    # Limit to months species is active
     month1 <- if(is.null(qval)){
                     min(obdatak[obdatak$Species == spp,]$Month)
                    } else {
@@ -107,36 +120,49 @@ fit_occ <- function(spp,
                    } else {
                     ceiling(quantile(obdatak[obdatak$Species == spp,]$Month, 1 - qval))
                      }
-  months <- rbind(months, data.frame(Year=kyear,
+    months <- rbind(months, data.frame(Year=kyear,
                                        min=month1,
                                        max=month2))
+
+    # Filter data to active months
     obdatak <- obdatak[obdatak$Month %in% month1:month2,]
+    # Merge the seasonal detection info
     obdatak <- merge(obdatak, pweek, by = "Week")
 
-    # Data prep
+    # Data preparation - matrices for unmarked
     #==================================================================
     # Extract data for species of interest
     obdatak$Occ <- 0
     obdatak[obdatak$Species == spp,]$Occ <- 1
 
-    # Add list length info
-    obdatak1 <- obdatak[,list(Occ=max(Occ), listL=unique(listL)), by=c("Date", "Gridref", covnames, "Week", "N")]
+    # Get detection/non-detections for species of interest
+    obdatak1 <- obdatak[, list(Occ=max(Occ)),
+                        by = c("Date", "Gridref", covnames,
+                             ifelse(listLtype == "cat", "listLcat", "listL"), "Week", "SEAS")]
 
     # Needs ordering appropriately by site then date I think
     obdatak1 <- obdatak1[order(obdatak1$Gridref, -obdatak1$Occ),]
 
-    # Reduce to minimal number of visits
+    # Augment to site/visit matrices for unmarked input
     obdatak1t <- do.call(plyr::rbind.fill.matrix, plyr::dlply(obdatak1,
                                                               "Gridref", function(a){matrix(a$Occ, nrow=1)}))
-    obdatak1tL <- do.call(plyr::rbind.fill.matrix, plyr::dlply(obdatak1,
+
+    if(listLtype == "cont")
+      obdatak1tL <- do.call(plyr::rbind.fill.matrix, plyr::dlply(obdatak1,
                                                                "Gridref", function(a){matrix(a$listL, nrow=1)}))
+
+    if(listLtype == "cat"){
+      obdatak1tL <- do.call(plyr::rbind.fill.matrix, plyr::dlply(obdatak1,
+                                                                 "Gridref", function(a){matrix(a$listLcat, nrow=1)}))
+    }
+
     obdatak1tPw <- do.call(plyr::rbind.fill.matrix, plyr::dlply(obdatak1,
-                                                                "Gridref", function(a){matrix(a$N, nrow=1)}))
+                                                                "Gridref", function(a){matrix(a$SEAS, nrow=1)}))
     obdatak1tEN <- unique(obdatak1[,c("Gridref", covnames), with=FALSE])
 
     obdatak1tEN$Gridref <- as.factor(obdatak1tEN$Gridref)
 
-    # Reduce max no. visits to 50
+    # Limit max no. visits to a site to 50
     if(ncol(obdatak1t) > 50){
       obdatak1t <- obdatak1t[,1:50]
       obdatak1tL <- obdatak1tL[,1:50]
@@ -144,15 +170,34 @@ fit_occ <- function(spp,
     }
 
     # Data set up
+
+    obscovs <- list(SEAS = obdatak1tPw)
+    if(listLtype == "cont") obscovs$logLL <- log(obdatak1tL)
+    if(listLtype == "cat") obscovs$listLcat <- obdatak1tL
+
     dataf <- unmarkedFrameOccu(obdatak1t,
-                               obsCovs = list(logLL=log(obdatak1tL), SEAS=obdatak1tPw),
+                               obsCovs = obscovs,
                                siteCovs = obdatak1tEN)
+    if(listLtype == "cat")
+      dataf@obsCovs$listLcat <- factor(dataf@obsCovs$listLcat, levels= c("single", "short","comp"))
+
+    # Alternative data formatting - needs R package auk
+    #occwide <- auk::format_unmarked_occu(obdatak1,
+    #                                  site_id = "Gridref",
+    #                     response = "Occ",
+    #                     site_covs = c("East", "North"),
+    #                     obs_covs = c("SEAS", "listLcat"))
+    #dataft <- formatWide(occwide, type = "unmarkedFrameOccu")
+    #dataft@obsCovs$listLcat <- factor(dataft@obsCovs$listLcat, levels= c("single", "short","comp"))
 
     # Fit occupancy model
     # if(multistart){
+    # Prepare starting values
     occfit <- starts <- list()
-    nparam <- length(attr(terms(formula(occformula)),"term.labels"))+
-    length(attr(terms(formula(detformula)),"term.labels"))+2
+    # Number of parameters based on model formulas
+    nparam <- ncol(model.matrix(formula(occformula), data = siteCovs(dataf)))+
+                   ncol(model.matrix(formula(detformula), data = obsCovs(dataf)))
+    # Initial values
     if(is.null(prev_start)){
         # If starting values not provided then try zeros and two other random starts
              starts[[1]] <- rep(0, nparam)
@@ -180,6 +225,7 @@ fit_occ <- function(spp,
                                            dataf, control=list(maxit=1000), engine = engine), silent=TRUE)
         }}
 
+      # Evaluate models based on AIC
       aicsk <- rep(NA, length(occfit))
       for(i in 1:length(occfit)){
         if(class(occfit[[i]])[1] =="try-error" ||
@@ -194,6 +240,7 @@ fit_occ <- function(spp,
       }
       # If null for all starts tried then skip this year
       if(all(is.na(aicsk))) next()
+
       # Save the best model in terms of aic
       best <- which(aicsk == min(aicsk, na.rm=TRUE)[1])
       occfit <- occfit[[best]]
@@ -203,41 +250,51 @@ fit_occ <- function(spp,
       aics <- rbind(aics, aicsk)
 
 
-    # Error checking
-    #==================================================================
-
+    # Save model output if valid
     if(is.null(occfit)) next()
     if(class(occfit)[1] != "try-error" && min(diag(unmarked::vcov(occfit))) > 0){
       prev_start <- unmarked::coef(occfit)
+      # Check variance covariance matrix
       if(min(eigen(unmarked::vcov(occfit, type="state"))$values)>=0){
+
         # Estimate index and standard error
         #==================================================================
         stateformula <- as.formula(paste("~", occfit@formula[3], sep=""))
+
+        # Model matrix for predicting occupancy using the site covs
         X <- model.matrix(stateformula, model.frame(stateformula, allsitesk))
+        # Occupancy on the logit scale
         y <-  c(X %*% unmarked::coef(occfit, "state"))
+        # Occupancy on the probability scale
         test <- plogis(y)
+        # Delta method
         dgdy <- plogis(y)/(1+exp(y)) #  exp(y)/(1+exp(y))^2
         dBeta <- X*dgdy
         mean_dBeta <- colMeans(dBeta, na.rm=TRUE)
+        # Variance and sd of occupancy index (mean occupancy)
         psi_var <- mean_dBeta %*% unmarked::vcov(occfit, type="state") %*% mean_dBeta
         psi_sd <- sqrt(psi_var)
 
-
+        # Mean occupancy (over all sites)
         I <- mean(test, na.rm=TRUE)
+        # Delta method for logit-scale variance
         mean_dBeta2 <- (1/I + 1/(1-I))*mean_dBeta
         psi_var_logit <- mean_dBeta2 %*% unmarked::vcov(occfit, type="state") %*% mean_dBeta2
 
+
+        # Logit function
         `logit` <- function(x){ log(x/(1-x)) }
 
+        # Output for that year
         z1 <- data.frame(Year = kyear,
-                         psi = plogis(unmarked::coef(occfit)[1]),
-                         psiA = I,
+                         psi = plogis(unmarked::coef(occfit)[1]), # occupancy intercept
+                         psiA = I, # occupancy index (mean occupancy)
                          psiA_L = plogis(logit(I) - 1.96*sqrt(psi_var_logit)),
                          psiA_U = plogis(logit(I) + 1.96*sqrt(psi_var_logit)),
                          psiA_Lunbounded = I - 1.96*psi_sd,
                          psiA_Uunbounded = I + 1.96*psi_sd,
-                         psiA_SD = psi_sd,
-                         psiA_SDb = sqrt(psi_var_logit),
+                         psiA_SD = psi_sd, # occupancy SD
+                         psiA_SDb = sqrt(psi_var_logit), # occupancy SD logit scale
                          AIC = occfit@AIC,
                          nRecords = nrow(subset(obdatak, Species == spp)),
                          nSquares = length(unique(subset(obdatak, Species == spp)$Gridref)),
@@ -303,6 +360,7 @@ fit_occ <- function(spp,
 
   }
 
+  # Trend estimation
   if(!is.null(trendyears) && !is.null(z) && nrow(z) > 2){
     trends <- do.call(rbind,
                       lapply(trendyears[trendyears >= minyear],

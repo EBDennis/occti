@@ -15,11 +15,11 @@ fit_occ(
   trendyears = NULL,
   nstart = 1,
   allsites = NULL,
-  qval = NULL,
+  qval = 0.025,
   prev_start = NULL,
   outputdir = NULL,
   printprogress = FALSE,
-  engine = engine,
+  engine = "C",
   prev_output = NULL,
   irun = 0
 )
